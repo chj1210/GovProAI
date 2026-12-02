@@ -923,6 +923,20 @@ function Stage3DisputeAndKmHub({
   const [previewSkillAudit, setPreviewSkillAudit] = useState(null);
   const [submitBanner, setSubmitBanner] = useState('');
 
+  // ADK 多代理協同管線 (km_ingestion_pipeline) 與 雲端 Vertex AI Agent Engine 切換 State
+  const [adkBlueprint, setAdkBlueprint] = useState(null);
+  const [adkExecutionTarget, setAdkExecutionTarget] = useState('local');
+  const [remoteAgentStatus, setRemoteAgentStatus] = useState(null);
+  const [cloudSessionId, setCloudSessionId] = useState('');
+  const [cloudFollowUp, setCloudFollowUp] = useState('');
+  const [cloudResult, setCloudResult] = useState(null);
+  const [isCloudRunning, setIsCloudRunning] = useState(false);
+  const [adkRawText, setAdkRawText] = useState(
+    '【採購申訴審議判斷書】案號：訴1150012號，招標機關：某工程處，採購預算 5,200 萬元。\n主旨：押標金不予發還與投標廠商資格認定爭議。\n說明：招標文件非屬特殊或巨額採購卻限定投標廠商須取得 ISO 9001 驗證並於投標時檢附原廠授權代理證明書，且未依採購法第58條程序即於招標文件規定未繳交差額保證金者押標金不予發還。申訴會認定違反採購法第36條、第37條及第58條，原異議處理結果撤銷，申訴有理由。'
+  );
+  const [adkResult, setAdkResult] = useState(null);
+  const [adkStatusMsg, setAdkStatusMsg] = useState('');
+
   useEffect(() => {
     fetch('/api/stage3/disputes/reference')
       .then((r) => r.json())
@@ -945,6 +959,14 @@ function Stage3DisputeAndKmHub({
       true
     );
     fetchKmMaterials('all', 'all', '');
+    fetch('/api/stage3/km/adk-blueprint')
+      .then((r) => r.json())
+      .then((bp) => setAdkBlueprint(bp))
+      .catch(() => {});
+    fetch('/api/stage3/km/remote-agent/status')
+      .then((r) => r.json())
+      .then((st) => setRemoteAgentStatus(st))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -1098,6 +1120,117 @@ function Stage3DisputeAndKmHub({
         );
       })
       .catch((err) => setSubmitBanner('❌ 上傳連線錯誤：' + String(err)));
+  };
+
+  const handleRunCloudAgent = (customFollowUpText) => {
+    const isFollowUp = Boolean(customFollowUpText && customFollowUpText.trim());
+    if (!isFollowUp && !adkRawText.trim()) {
+      setAdkStatusMsg('⚠️ 請先貼上異議／申訴／調解／函釋或查核調查報告原文。');
+      return;
+    }
+    if (isCloudRunning) return;
+    setIsCloudRunning(true);
+    setAdkStatusMsg(
+      isFollowUp
+        ? '⏳ 正在向 GCP Vertex AI Agent Engine 傳送同 Session 追問，請稍候...'
+        : '⏳ 正在連線 GCP Vertex AI Agent Engine（Gemini 多代理實時推理 ＋ 277 項錯誤態樣比對）...'
+    );
+    fetch('/api/stage3/km/remote-agent/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: isFollowUp ? customFollowUpText.trim() : '',
+        raw_text: isFollowUp ? '' : adkRawText,
+        doc_type_hint: 'auto',
+        user_id: 'govpro-web-auditor',
+        session_id: cloudSessionId || '',
+        include_local_structuring: !isFollowUp,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        setIsCloudRunning(false);
+        if (data.detail) {
+          setAdkStatusMsg('❌ 雲端 Vertex AI Agent Engine 呼叫失敗：' + data.detail);
+          return;
+        }
+        if (data.cloud) {
+          setCloudResult(data.cloud);
+          if (data.cloud.session_id) setCloudSessionId(data.cloud.session_id);
+          setAdkStatusMsg(
+            '✅ 雲端 Vertex AI Agent Engine 推理完成（耗時 ' +
+              data.cloud.latency_ms +
+              ' ms｜Engine ID: ' +
+              data.cloud.agent_engine_short_id +
+              '｜Session: ' +
+              (data.cloud.session_id || '').slice(0, 14) +
+              '…）。您可繼續追問，或直接點「HITL 確認並原子寫入」落盤至本機知識庫。'
+          );
+        }
+        if (data.pipeline) setAdkResult(data.pipeline);
+        if (data.analytics) setKmAnalytics(data.analytics);
+        if (data.drawer_update && onUpdateDrawer) onUpdateDrawer(data.drawer_update);
+        if (isFollowUp) setCloudFollowUp('');
+      })
+      .catch((err) => {
+        setIsCloudRunning(false);
+        setAdkStatusMsg('❌ 雲端連線發生錯誤：' + String(err));
+      });
+  };
+
+  const handleRunAdkPipeline = (confirmCommit) => {
+    if (!adkRawText.trim()) {
+      setAdkStatusMsg('⚠️ 請先貼上異議／申訴／調解／函釋或查核調查報告原文。');
+      return;
+    }
+    setAdkStatusMsg(
+      confirmCommit
+        ? '⏳ 正在執行 HITL 確認並透過 FileLock + os.replace 原子寫入 data/km_materials.json...'
+        : '⏳ 正在執行 ADK 多代理管線（CaseParserAgent ➔ ErroneousPatternMatcherAgent ➔ GovernanceReviewerAgent）...'
+    );
+    fetch('/api/stage3/km/adk-ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        raw_text: adkRawText,
+        doc_type_hint: 'auto',
+        hitl_confirm: Boolean(confirmCommit),
+        allow_duplicate: false,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.pipeline) {
+          setAdkResult(data.pipeline);
+          if (data.pipeline.duplicate_detected) {
+            setAdkStatusMsg(
+              '⚠️ 去重指紋攔截：知識庫已存在相同案件（ID: ' +
+                data.pipeline.duplicate_existing_id +
+                '），已自動略過重複寫入。'
+            );
+          } else if (data.pipeline.hitl_committed) {
+            setAdkStatusMsg(
+              '✅ HITL 確認並原子落盤成功！新素材 ID：' +
+                data.pipeline.candidate_item.id +
+                '｜SHA-256：' +
+                (data.pipeline.candidate_item.audit_hash_sha256 || '').slice(0, 16) +
+                '…（已重算機關高頻熱點回饋閉環）'
+            );
+            fetchKmMaterials(filterDocType, filterPatternCode, filterQuery);
+          } else {
+            setAdkStatusMsg(
+              '✅ ADK 三代理結構化解析與防弊覆核完成（完備度 ' +
+                data.pipeline.governance_review.quality_score +
+                '/100，命中 ' +
+                (data.pipeline.pattern_report.matched_patterns || []).length +
+                ' 項錯誤態樣），請人工覆核後點選「HITL 確認原子寫入」。'
+            );
+          }
+        }
+        if (data.analytics) setKmAnalytics(data.analytics);
+        if (data.drawer_update && onUpdateDrawer) onUpdateDrawer(data.drawer_update);
+      })
+      .catch((err) => setAdkStatusMsg('❌ ADK 管線執行失敗：' + String(err)));
   };
 
   const handlePreviewAutoTag = () => {
@@ -1544,7 +1677,111 @@ function Stage3DisputeAndKmHub({
                         }) }, React.createElement("div", { "className": "km-bar-label" }, React.createElement("span", { "className": "badge-navy" }, (tp.code)), React.createElement("span", { "className": "km-bar-text" }, (tp.pattern_preview)), React.createElement("strong", null, (tp.count), " 案")), React.createElement("div", { "className": "km-bar-track" }, React.createElement("div", { "className": "km-bar-fill", "style": ({ width: widthPct + '%' }) })))
                     );
                   }))))))
-        ))), React.createElement("section", { "className": "content-card" }, React.createElement("div", { "className": "card-header-row" }, React.createElement("div", null, React.createElement("h2", { "className": "section-heading" }, "✍️ 【新增知識管理素材】（支援直接上傳工程會函釋 PDF、監察調查報告、申訴／調解／稽核檔案）"), React.createElement("p", { "className": "section-desc" }, "直接上傳", React.createElement("strong", null, ".pdf / .docx / .odt / .txt"), "公文或報告，後端將自動抽取內文、辨識發文字號與民國日期、歸檔原檔並自動呼叫 277 項錯誤行為態樣 Agent Skill 標註入庫。")), React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }) }, React.createElement("label", { "className": "btn-primary", "style": ({ cursor: 'pointer', display: 'inline-block' }) }, "📤 上傳工程會函釋／調查報告 PDF（自動解析填表）", React.createElement("input", { "type": "file", "accept": ".pdf,.docx,.odt,.txt,.md,.csv,.json", "onChange": ((e) => handleKmFileImport(e, false)), "style": ({ display: 'none' }) })), React.createElement("label", { "className": "btn-amber", "style": ({ cursor: 'pointer', display: 'inline-block' }) }, "⚡ 上傳 PDF 並直接自動入庫", React.createElement("input", { "type": "file", "accept": ".pdf,.docx,.odt,.txt,.md,.csv,.json", "onChange": ((e) => handleKmFileImport(e, true)), "style": ({ display: 'none' }) })), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('appeal')) }, "⚡ 申訴範例"), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('mediation')) }, "⚡ 調解範例"), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('investigation')) }, "⚡ 監察調查範例"))), (formSourceFile && (
+        ))), React.createElement("section", { "className": "content-card" }, React.createElement("div", { "className": "card-header-row" }, React.createElement("div", null, React.createElement("span", { "className": "badge-navy" }, "ADK MULTI-AGENT PIPELINE · km_ingestion_pipeline (Schema v", (adkBlueprint ? adkBlueprint.storage_schema_version : '2.0.0'), ")"), React.createElement("h2", { "className": "section-heading", "style": ({ marginTop: '6px' }) }, "🤖 【ADK 多代理協同攝取 ＆ 原子持久化工作台】（CaseParser ➔ PatternMatcher ➔ GovernanceReviewer ➔ FileLock 寫盤）"), React.createElement("p", { "className": "section-desc" }, "直接貼上原始異議、申訴審議判斷、履約調解或監察／稽核報告內文，由 ADK 四階段代理自動完成 Pydantic Schema 解析、277 項錯誤態樣信心分數與溯源理由比對、機關高頻熱點預警與 SHA-256 軌跡雜湊，經 HITL 確認後原子寫入", React.createElement("code", null, "data/km_materials.json"), "（含去重指紋防護）。")), React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }) }, (adkBlueprint && (
+              React.createElement("span", { "className": (adkExecutionTarget === 'cloud' ? 'badge-navy' : 'badge-emerald') }, "目前引擎：", (adkExecutionTarget === 'cloud'
+                  ? '☁️ 雲端 Vertex AI Agent Engine'
+                  : adkBlueprint.adk_sdk_installed
+                  ? '🏠 本機內網 ADK SDK'
+                  : '🏠 本機離線 ADK 模式'))
+            )), (remoteAgentStatus && remoteAgentStatus.configured && remoteAgentStatus.console_url && (
+              React.createElement("a", { "href": (remoteAgentStatus.console_url), "target": "_blank", "rel": "noreferrer", "className": "btn-outline-sm", "style": ({ textDecoration: 'none' }) }, "🔗 GCP Agent Engine 監控台")
+            )))), React.createElement("div", { "className": "res-item", "style": ({
+            marginBottom: '14px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }) }, React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }) }, React.createElement("strong", null, "⚡ 一鍵切換執行引擎："), React.createElement("button", { "className": (adkExecutionTarget === 'local' ? 'chip-btn active' : 'chip-btn'), "onClick": (() => {
+                setAdkExecutionTarget('local');
+                setAdkStatusMsg('🏠 已切換為「本機內網離線 ADK 引擎」（零外部網路、毫秒級結構化比對與本地原子落盤）。');
+              }) }, "🏠 本機內網離線 ADK（毫秒級／免連外網）"), React.createElement("button", { "className": (adkExecutionTarget === 'cloud' ? 'chip-btn active' : 'chip-btn'), "onClick": (() => {
+                setAdkExecutionTarget('cloud');
+                if (remoteAgentStatus && remoteAgentStatus.ready) {
+                  setAdkStatusMsg(
+                    '☁️ 已切換為「GCP Vertex AI Agent Engine 雲端多代理模式」（Project: ' +
+                      remoteAgentStatus.project +
+                      '｜ID: ' +
+                      remoteAgentStatus.agent_engine_short_id +
+                      '）。'
+                  );
+                } else {
+                  setAdkStatusMsg(
+                    '⚠️ 尚未偵測到完整雲端設定，請確認 adk_km_agent/.env 已填入 GOOGLE_CLOUD_PROJECT 與 AGENT_ENGINE_ID。'
+                  );
+                }
+              }) }, "☁️ 雲端 Vertex AI Agent Engine（Gemini 多代理實時推理）")), React.createElement("div", { "style": ({ fontSize: '13px', color: '#475569' }) }, (remoteAgentStatus && remoteAgentStatus.ready ? (
+              React.createElement("span", null, "🟢 雲端就緒：", React.createElement("code", null, (remoteAgentStatus.agent_engine_short_id)), "（", (remoteAgentStatus.location), "）")
+            ) : (
+              React.createElement("span", null, "🟡 雲端尚未綁定 AGENT_ENGINE_ID（可執行 deploy_agent_engine.py 部署）")
+            )))), React.createElement("div", { "className": "scanner-workbench-grid" }, React.createElement("div", { "className": "scanner-input-panel" }, React.createElement("strong", null, "📝 貼上原始案件／公文／調查報告文本（", (adkExecutionTarget === 'cloud'
+                ? '送交雲端 Vertex AI Agent Engine 深度推理 ＋ 同步本機 HITL 草稿'
+                : '供本機 ADK 管線一鍵解析'), "）"), React.createElement("textarea", { "className": "scanner-textarea", "rows": (6), "style": ({ marginTop: '8px' }), "value": (adkRawText), "onChange": ((e) => setAdkRawText(e.target.value)), "placeholder": "貼上申訴審議判斷書、調解建議、採購稽核或監察調查報告原文..." }), React.createElement("div", { "style": ({ display: 'flex', gap: '10px', flexWrap: 'wrap' }) }, (adkExecutionTarget === 'cloud' ? (
+                React.createElement("button", { "className": "btn-primary", "disabled": (isCloudRunning), "onClick": (() => handleRunCloudAgent('')) }, (isCloudRunning
+                    ? '⏳ 雲端 Vertex AI Agent Engine 推理中...'
+                    : '☁️ 呼叫雲端 Vertex AI Agent Engine 深度解析（HITL 預覽）'))
+              ) : (
+                React.createElement("button", { "className": "btn-primary", "onClick": (() => handleRunAdkPipeline(false)) }, "🚀 執行本機 ADK 三代理結構化解析與防弊覆核（HITL 預覽）")
+              )), React.createElement("button", { "className": "btn-amber", "onClick": (() => handleRunAdkPipeline(true)) }, "✅ HITL 確認並原子寫入 data/km_materials.json")), (adkExecutionTarget === 'cloud' && (
+              React.createElement("div", { "style": ({ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }) }, React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }) }, React.createElement("button", { "className": "chip-btn", "disabled": (isCloudRunning), "onClick": (() =>
+                      handleRunCloudAgent(
+                        '請呼叫 get_km_hotspots_tool 查詢本機關目前累計高頻命中的政府採購錯誤行為態樣 TOP 排行，並條列下一年度採購稽核防弊重點。'
+                      )) }, "🔥 雲端查詢機關高頻缺失熱點"), React.createElement("button", { "className": "chip-btn", "disabled": (isCloudRunning), "onClick": (() => {
+                      setCloudSessionId('');
+                      setCloudResult(null);
+                      setAdkStatusMsg('🔄 已清除目前雲端 Session，下一則指令將建立全新的 Vertex AI 對話上下文。');
+                    }) }, "🔄 開啟新雲端 Session"), (cloudSessionId && (
+                    React.createElement("span", { "className": "badge-navy" }, "Session: ", (cloudSessionId.slice(0, 16)), "…")
+                  ))), React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap' }) }, React.createElement("input", { "type": "text", "className": "filter-search-input", "style": ({ flex: 1, minWidth: '220px' }), "value": (cloudFollowUp), "onChange": ((e) => setCloudFollowUp(e.target.value)), "placeholder": "在同一雲端 Session 繼續追問（例：請草擬本案監察院糾正案文要點或採購稽核缺失改善通知）..." }), React.createElement("button", { "className": "btn-secondary", "disabled": (isCloudRunning || !cloudFollowUp.trim()), "onClick": (() => handleRunCloudAgent(cloudFollowUp)) }, "💬 送出雲端追問")))
+            )), (adkStatusMsg && (
+              React.createElement("div", { "className": "safe-harbor-box", "style": ({ marginTop: '12px', marginBottom: 0 }) }, (adkStatusMsg))
+            ))), React.createElement("div", { "className": "scanner-output-panel" }, React.createElement("strong", null, "🕸️", (' '), (adkExecutionTarget === 'cloud'
+                ? '雲端 Vertex AI Agent Engine 推理結果 ＆ 本機 HITL 覆核預覽'
+                : 'ADK 多代理執行軌跡 ＆ HITL 結構化覆核預覽')), (cloudResult && (
+              React.createElement("div", { "className": "res-item", "style": ({
+                  marginTop: '10px',
+                  borderLeft: '4px solid #0F2942',
+                  backgroundColor: '#F8FAFC',
+                }) }, React.createElement("div", { "style": ({
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '6px',
+                  }) }, React.createElement("strong", null, "☁️ Vertex AI Agent Engine 雲端 Gemini 多代理回覆"), React.createElement("div", null, React.createElement("span", { "className": "badge-emerald" }, (cloudResult.latency_ms), " ms"), (' '), React.createElement("span", { "className": "badge-navy" }, "ID: ", (cloudResult.agent_engine_short_id)))), (cloudResult.events && cloudResult.events.length > 0 && (
+                  React.createElement("div", { "style": ({ marginTop: '8px', fontSize: '12.5px', color: '#475569' }) }, React.createElement("strong", null, "雲端多代理工具呼叫軌跡："), (cloudResult.events.map((ev, idx) => (
+                      React.createElement("div", { "key": (idx), "style": ({ marginTop: '3px', paddingLeft: '6px' }) }, React.createElement("span", { "className": "badge-navy" }, "#", (ev.step), " ", (ev.author)), (' '), (ev.tool_calls && ev.tool_calls.length > 0 && (
+                          React.createElement("span", null, "🔧 呼叫 ", (ev.tool_calls.join(', ')), " ")
+                        )), (ev.tool_responses && ev.tool_responses.length > 0 && (
+                          React.createElement("span", null, "📥 回傳 ", (ev.tool_responses.join(', ')))
+                        )))
+                    ))))
+                )), React.createElement("div", { "style": ({
+                    marginTop: '10px',
+                    padding: '10px 12px',
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #CBD5E1',
+                    borderRadius: '8px',
+                    whiteSpace: 'pre-wrap',
+                    fontSize: '13.5px',
+                    lineHeight: '1.65',
+                    color: '#1E293B',
+                    maxHeight: '340px',
+                    overflowY: 'auto',
+                  }) }, (cloudResult.final_response)))
+            )), (!adkResult && !cloudResult && (
+              React.createElement("div", { "className": "res-item", "style": ({ marginTop: '10px' }) }, "點擊左側「執行 ADK 三代理結構化解析與防弊覆核」，系統將依序調用：", React.createElement("ol", { "style": ({ margin: '6px 0 0', paddingLeft: '20px' }) }, React.createElement("li", null, React.createElement("strong", null, "CaseParserAgent"), "：抽取案號、機關、預算萬元、法條並驗證 Pydantic Draft"), React.createElement("li", null, React.createElement("strong", null, "ErroneousPatternMatcherAgent"), "：比對 277 項錯誤行為態樣並輸出信心分數、溯源理由與熱點預警"), React.createElement("li", null, React.createElement("strong", null, "GovernanceReviewerAgent"), "：覆核缺漏欄位、產出防弊重點摘要與後續採購／查核提醒"), React.createElement("li", null, React.createElement("strong", null, "save_km_material_tool"), "：HITL 確認後去重檢核、計算 SHA-256 並以 FileLock + os.replace 原子落盤")))
+            )), (adkResult && (
+              React.createElement("div", { "style": ({ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '10px' }) }, React.createElement("div", { "className": "res-item" }, React.createElement("strong", null, "⚙️ 四階段 ADK 代理執行軌跡："), ((adkResult.trace || []).map((st, idx) => (
+                    React.createElement("div", { "key": (idx), "style": ({ fontSize: '13.5px', marginTop: '4px' }) }, React.createElement("span", { "className": "badge-navy" }, "STEP ", (idx + 1)), (' '), React.createElement("strong", null, (st.agent_name)), (' '), React.createElement("span", { "className": "badge-emerald" }, (st.status), " (", (st.latency_ms), " ms)"), React.createElement("div", { "style": ({ color: '#475569', paddingLeft: '8px' }) }, (st.output_summary)))
+                  )))), React.createElement("div", { "className": "res-item" }, React.createElement("strong", null, "🛡️ GovernanceReviewerAgent 防弊重點摘要（完備度 ", (adkResult.governance_review.quality_score), "/100）："), React.createElement("p", { "style": ({ margin: '6px 0' }) }, (adkResult.governance_review.executive_summary)), React.createElement("div", { "style": ({ fontSize: '13px', color: '#0F2942' }) }, "🔐 SHA-256 稽核軌跡指紋：", React.createElement("code", null, ((adkResult.candidate_item.audit_hash_sha256 || '').slice(0, 28)), "…"))), (adkResult.pattern_report.hotspot_alerts && adkResult.pattern_report.hotspot_alerts.length > 0 && (
+                  React.createElement("div", { "className": "defect-warning-line" }, (adkResult.pattern_report.hotspot_alerts.map((al, i) => (
+                      React.createElement("div", { "key": (i) }, (al))
+                    ))))
+                )), React.createElement("div", { "className": "res-item" }, React.createElement("strong", null, "🎯 命中錯誤行為態樣（含信心分數與溯源理由）："), ((adkResult.pattern_report.matched_patterns || []).map((mp) => (
+                    React.createElement("div", { "key": (mp.code), "style": ({ marginTop: '6px', paddingTop: '6px', borderTop: '1px dashed #E2E8F0', fontSize: '13.5px' }) }, React.createElement("span", { "className": (mp.severity === 'CRITICAL' ? 'badge-red' : 'badge-amber') }, (mp.code)), (' '), React.createElement("strong", null, (mp.name)), (' '), React.createElement("span", { "className": "badge-navy" }, "信心 ", (Math.round((mp.confidence || 0.85) * 100)), "%"), (mp.is_agency_hotspot && React.createElement("span", { "className": "badge-red", "style": ({ marginLeft: '6px' }) }, "🔥 機關高頻熱點")), React.createElement("div", { "style": ({ color: '#475569', marginTop: '2px' }) }, (mp.rationale)))
+                  )))))
+            ))))), React.createElement("section", { "className": "content-card" }, React.createElement("div", { "className": "card-header-row" }, React.createElement("div", null, React.createElement("h2", { "className": "section-heading" }, "✍️ 【新增知識管理素材】（支援直接上傳工程會函釋 PDF、監察調查報告、申訴／調解／稽核檔案）"), React.createElement("p", { "className": "section-desc" }, "直接上傳", React.createElement("strong", null, ".pdf / .docx / .odt / .txt"), "公文或報告，後端將自動抽取內文、辨識發文字號與民國日期、歸檔原檔並自動呼叫 277 項錯誤行為態樣 Agent Skill 標註入庫。")), React.createElement("div", { "style": ({ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }) }, React.createElement("label", { "className": "btn-primary", "style": ({ cursor: 'pointer', display: 'inline-block' }) }, "📤 上傳工程會函釋／調查報告 PDF（自動解析填表）", React.createElement("input", { "type": "file", "accept": ".pdf,.docx,.odt,.txt,.md,.csv,.json", "onChange": ((e) => handleKmFileImport(e, false)), "style": ({ display: 'none' }) })), React.createElement("label", { "className": "btn-amber", "style": ({ cursor: 'pointer', display: 'inline-block' }) }, "⚡ 上傳 PDF 並直接自動入庫", React.createElement("input", { "type": "file", "accept": ".pdf,.docx,.odt,.txt,.md,.csv,.json", "onChange": ((e) => handleKmFileImport(e, true)), "style": ({ display: 'none' }) })), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('appeal')) }, "⚡ 申訴範例"), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('mediation')) }, "⚡ 調解範例"), React.createElement("button", { "className": "chip-btn", "onClick": (() => fillSampleKmReport('investigation')) }, "⚡ 監察調查範例"))), (formSourceFile && (
           React.createElement("div", { "className": "res-item", "style": ({ marginBottom: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }) }, React.createElement("span", null, "📎 已夾帶歸檔原檔：", React.createElement("strong", null, (formSourceFile.original_filename)), "（", (formSourceFile.page_count || 1), " 頁，", (Math.round((formSourceFile.file_size_bytes || 0) / 1024)), "KB）"), React.createElement("a", { "href": (formSourceFile.download_url), "target": "_blank", "rel": "noreferrer", "className": "btn-outline-sm", "style": ({ textDecoration: 'none' }) }, "📄 檢視原檔"))
         )), (submitBanner && React.createElement("div", { "className": "safe-harbor-box" }, (submitBanner))), React.createElement("div", { "className": "km-form-box" }, React.createElement("div", { "className": "form-row-3" }, React.createElement("div", { "className": "form-group" }, React.createElement("label", null, "素材類別："), React.createElement("select", { "value": (formDocType), "onChange": ((e) => setFormDocType(e.target.value)) }, (kmDocTypes.map((dt) => (
                   React.createElement("option", { "key": (dt.id), "value": (dt.id) }, (dt.label))
@@ -1585,8 +1822,10 @@ function Stage3DisputeAndKmHub({
                           })) }, "🔏 帶入 PDF 報告")
                     )), React.createElement("button", { "className": "btn-outline-sm", "style": ({ color: '#B91C1C', borderColor: '#B91C1C' }), "onClick": (() => handleDeleteKm(rec.id)) }, "🗑️ 刪除"))), React.createElement("h3", { "className": "km-record-title" }, (rec.title)), React.createElement("div", { "className": "km-record-meta-row" }, React.createElement("span", null, "🏛️ 受理／查核單位：", (rec.authority)), React.createElement("span", null, "🏢 受查核／招標機關：", (rec.agency)), React.createElement("span", null, "📌 爭點：", (rec.dispute_topic))), React.createElement("div", { "className": "km-outcome-line" }, React.createElement("strong", null, "⚖️ 處理結果／決議："), (rec.outcome)), (rec.matched_patterns_detail && rec.matched_patterns_detail.length > 0 && (
                   React.createElement("div", { "className": "km-pattern-chips" }, React.createElement("strong", { "style": ({ fontSize: '13.5px', color: '#0F2942' }) }, "🤖 命中錯誤態樣："), (rec.matched_patterns_detail.map((pd) => (
-                      React.createElement("span", { "key": (pd.code), "className": (pd.severity === 'CRITICAL' ? 'badge-red' : 'badge-amber'), "title": (pd.pattern) }, (pd.code), "（", (pd.category), "）")
+                      React.createElement("span", { "key": (pd.code), "className": (pd.severity === 'CRITICAL' ? 'badge-red' : 'badge-amber'), "title": (pd.pattern), "title": (pd.rationale || pd.pattern) }, (pd.code), "（", (pd.category), "）", (pd.is_agency_hotspot ? '🔥 ' : ''), (pd.code), "（", (pd.category), "｜", (Math.round((pd.confidence || 0.88) * 100)), "%）")
                     ))))
+                )), (rec.audit_hash_sha256 && (
+                  React.createElement("div", { "style": ({ fontSize: '12.5px', color: '#64748B', marginBottom: '8px' }) }, "🔐 SHA-256 稽核指紋：", React.createElement("code", null, (rec.audit_hash_sha256.slice(0, 24)), "…"))
                 )), (isExpanded && (
                   React.createElement("div", { "className": "km-expanded-body" }, React.createElement("div", { "className": "res-item" }, React.createElement("strong", null, "📄 案情摘要與事實經過："), React.createElement("p", { "style": ({ whiteSpace: 'pre-wrap' }) }, (rec.facts_summary))), React.createElement("div", { "className": "res-item" }, React.createElement("strong", null, "⚖️ 審議判斷／調解建議／查核調查結論："), React.createElement("p", { "style": ({ whiteSpace: 'pre-wrap' }) }, (rec.decision_or_findings))), React.createElement("div", { "className": "safe-harbor-box", "style": ({ marginBottom: 0 }) }, React.createElement("strong", null, "💡 知識管理（KM）教訓與防弊要點："), React.createElement("p", { "style": ({ whiteSpace: 'pre-wrap', margin: '6px 0 0' }) }, (rec.km_lessons))))
                 )), React.createElement("div", { "className": "km-footer-tags" }, ((rec.law_refs || []).map((lr, i) => (

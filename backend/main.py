@@ -8,11 +8,12 @@ import os
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
-from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form
+from fastapi import FastAPI, Query, HTTPException, UploadFile, File, Form, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+import hmac
 import json
 import mimetypes
 
@@ -58,6 +59,14 @@ from backend.document_parser import (
     save_uploaded_file,
     extract_document_text,
     extract_official_doc_metadata,
+)
+from adk_km_agent import (
+    get_adk_pipeline_blueprint,
+    run_km_ingestion_pipeline,
+)
+from backend.remote_agent_client import (
+    get_remote_agent_status,
+    query_remote_agent_engine,
 )
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -218,7 +227,30 @@ class KmMaterialCreateRequest(BaseModel):
     law_refs: List[str] = Field(default_factory=list)
     tags: List[str] = Field(default_factory=list)
     auto_tag_patterns: bool = True
+    allow_duplicate: bool = True
     source_file: Optional[Dict[str, Any]] = None
+
+
+class AdkKmIngestRequest(BaseModel):
+    raw_text: str = Field(..., min_length=1, description="原始異議／申訴／調解／函釋或查核調查報告文本")
+    doc_type_hint: str = Field(default="auto", description="auto 或指定素材類別")
+    filename: str = Field(default="", description="來源檔名（可選）")
+    hitl_confirm: bool = Field(default=False, description="False=HITL 預覽覆核；True=確認後原子寫入 data/km_materials.json")
+    allow_duplicate: bool = Field(default=False, description="是否允許同指紋重複寫入（預設 False 啟用去重保護）")
+    checked_codes: List[str] = Field(default_factory=list, description="稽核人員補充勾選之錯誤態樣代碼")
+    override_fields: Optional[Dict[str, Any]] = Field(default=None, description="HITL 人工補填或修正欄位")
+
+
+class RemoteAgentQueryRequest(BaseModel):
+    message: str = Field(default="", description="直接對雲端 Vertex AI Agent Engine 發送之指令或追問")
+    raw_text: str = Field(default="", description="案件／公文原文（若提供將自動組合分析提示並同步產出本機 HITL 結構化草稿）")
+    doc_type_hint: str = Field(default="auto", description="auto 或指定素材類別")
+    user_id: str = Field(default="govpro-web-auditor", description="呼叫者識別碼")
+    session_id: str = Field(default="", description="續用既有雲端對話 Session ID（留空則新建）")
+    include_local_structuring: bool = Field(
+        default=True,
+        description="是否在回傳雲端 LLM 推理結果的同時，同步產出本機 Pydantic HITL 預覽草稿以利一鍵落盤",
+    )
 
 
 # ============================================================================
@@ -561,7 +593,10 @@ def api_stage3_km_list(
 
 @app.post("/api/stage3/km/materials")
 def api_stage3_km_create(req: KmMaterialCreateRequest) -> Dict[str, Any]:
-    created = KM_REPO.create_material(req.model_dump())
+    created = KM_REPO.create_material(
+        req.model_dump(),
+        allow_duplicate=req.allow_duplicate,
+    )
     rec = created["record"]
     nav = run_navigator_agent(
         f"{rec.get('title', '')} {rec.get('dispute_topic', '')} {rec.get('decision_or_findings', '')}",
@@ -569,8 +604,11 @@ def api_stage3_km_create(req: KmMaterialCreateRequest) -> Dict[str, Any]:
         amount_twd=rec.get("budget_twd") or 50_000_000,
     )
     return {
-        "status": "created",
+        "status": "duplicate" if created.get("duplicate_detected") else "created",
+        "duplicate_detected": created.get("duplicate_detected", False),
+        "existing_id": created.get("existing_id"),
         "record": rec,
+        "metadata": created.get("metadata"),
         "skill_audit": created["skill_audit"],
         "analytics": KM_REPO.get_analytics(),
         "drawer_update": {
@@ -578,6 +616,178 @@ def api_stage3_km_create(req: KmMaterialCreateRequest) -> Dict[str, Any]:
             "textbook_citations": nav["textbook_citations"],
             "agent_topology": nav["agent_topology"],
         },
+    }
+
+
+@app.post("/api/stage3/km/webhook")
+def api_stage3_km_webhook_ingest(
+    req: KmMaterialCreateRequest,
+    x_km_webhook_token: Optional[str] = Header(default=None, alias="X-KM-Webhook-Token"),
+    authorization: Optional[str] = Header(default=None, alias="Authorization"),
+) -> Dict[str, Any]:
+    """
+    專供遠端 Google ADK / Vertex AI Agent Runtime 回寫內網之受保護 Webhook 接收端點：
+      - 採 Fail-Closed 安全設計：內網主機必須設定環境變數 `KM_WEBHOOK_API_TOKEN`，否則回傳 503。
+      - 驗證 `X-KM-Webhook-Token` 或 `Authorization: Bearer <token>`（使用常數時間比對防時序攻擊）。
+      - 預設啟用去重保護並以 FileLock + fsync + os.replace 原子落盤至 data/km_materials.json。
+    """
+    expected_token = os.getenv("KM_WEBHOOK_API_TOKEN", "").strip()
+    if not expected_token:
+        raise HTTPException(
+            status_code=503,
+            detail="內網主機尚未設定環境變數 KM_WEBHOOK_API_TOKEN，拒絕未授權保護之 Webhook 寫入。",
+        )
+
+    provided_token = (x_km_webhook_token or "").strip()
+    if not provided_token and authorization:
+        auth_val = authorization.strip()
+        if auth_val.lower().startswith("bearer "):
+            provided_token = auth_val[7:].strip()
+
+    if not provided_token or not hmac.compare_digest(provided_token, expected_token):
+        raise HTTPException(
+            status_code=401,
+            detail="Webhook API Token 驗證失敗（缺少或無效的 X-KM-Webhook-Token）。",
+        )
+
+    payload = req.model_dump()
+    # 遠端 Webhook 若未顯式要求允許重複，預設以去重保護為原則
+    allow_dup = bool(payload.get("allow_duplicate", False)) if "allow_duplicate" in req.model_fields_set else False
+    created = KM_REPO.create_material(payload, allow_duplicate=allow_dup)
+    return {
+        "status": "duplicate" if created.get("duplicate_detected") else "created",
+        "source": "adk_remote_webhook",
+        "duplicate_detected": created.get("duplicate_detected", False),
+        "existing_id": created.get("existing_id"),
+        "record": created["record"],
+        "metadata": created.get("metadata"),
+    }
+
+
+@app.get("/api/stage3/km/adk-blueprint")
+def api_stage3_km_adk_blueprint() -> Dict[str, Any]:
+    """檢視 ADK 多代理 KM 攝取與防弊標註管線架構、執行模式與機關高頻缺失熱點。"""
+    return get_adk_pipeline_blueprint()
+
+
+@app.post("/api/stage3/km/adk-ingest")
+def api_stage3_km_adk_ingest(req: AdkKmIngestRequest) -> Dict[str, Any]:
+    """
+    執行 ADK 多代理協同管線（km_ingestion_pipeline）：
+      1. CaseParserAgent ➔ 結構化 Pydantic 草稿 (ParsedCaseDraft)
+      2. ErroneousPatternMatcherAgent ➔ 277 項錯誤行為態樣比對 + 信心分數 + 溯源理由 + 熱點預警
+      3. GovernanceReviewerAgent ➔ 完備性覆核 + 防弊摘要 + 後續提醒
+      4. save_km_material_tool ➔ 若 hitl_confirm=True，執行去重檢核 + FileLock + os.replace 原子落盤
+    """
+    pipeline_res = run_km_ingestion_pipeline(
+        raw_text=req.raw_text,
+        doc_type_hint=req.doc_type_hint,
+        filename=req.filename,
+        hitl_confirm=req.hitl_confirm,
+        allow_duplicate=req.allow_duplicate,
+        checked_codes=req.checked_codes,
+        override_fields=req.override_fields,
+    )
+    cand = pipeline_res.candidate_item
+    nav = run_navigator_agent(
+        f"{cand.title} {cand.dispute_topic} {' '.join(cand.law_refs[:4])}",
+        stage="stage3",
+        amount_twd=cand.budget_twd or 50_000_000,
+    )
+    return {
+        "pipeline": pipeline_res.model_dump(mode="json"),
+        "analytics": KM_REPO.get_analytics(),
+        "drawer_update": {
+            "law_cards": nav["law_cards"],
+            "textbook_citations": nav["textbook_citations"],
+            "agent_topology": nav["agent_topology"],
+        },
+    }
+
+
+@app.get("/api/stage3/km/remote-agent/status")
+def api_stage3_km_remote_agent_status() -> Dict[str, Any]:
+    """檢核雲端 Google Vertex AI Agent Engine 設定狀態與 Resource ID（離線快速檢查，不外洩金鑰）。"""
+    return get_remote_agent_status()
+
+
+@app.post("/api/stage3/km/remote-agent/query")
+def api_stage3_km_remote_agent_query(req: RemoteAgentQueryRequest) -> Dict[str, Any]:
+    """
+    透過本機 FastAPI 代理一鍵呼叫已部署於 GCP Vertex AI Agent Engine 的多代理系統：
+      - 支援案件原文自動組裝三代理防弊解析提示，或於同一 Session 進行多輪追問。
+      - 若 include_local_structuring=True 且提供 raw_text，同步回傳本機 Pydantic HITL 結構化預覽，
+        讓使用者審核雲端 Gemini 深度推理與 277 項錯誤態樣比對後，一鍵原子落盤至 data/km_materials.json。
+    """
+    status = get_remote_agent_status()
+    if not status["configured"]:
+        raise HTTPException(
+            status_code=503,
+            detail="尚未於 adk_km_agent/.env 設定有效的 GOOGLE_CLOUD_PROJECT 與 AGENT_ENGINE_ID，請先完成雲端部署。",
+        )
+    if not status["sdk_installed"]:
+        raise HTTPException(
+            status_code=503,
+            detail="本機環境尚未安裝 google-cloud-aiplatform[adk,agent_engines]，無法連線雲端 Agent Engine。",
+        )
+
+    raw_text = (req.raw_text or "").strip()
+    custom_msg = (req.message or "").strip()
+    if custom_msg and raw_text:
+        prompt = f"{custom_msg}\n\n【案件／公文原文】\n{raw_text}"
+    elif custom_msg:
+        prompt = custom_msg
+    elif raw_text:
+        prompt = (
+            "請依序執行 CaseParserAgent ➔ ErroneousPatternMatcherAgent ➔ GovernanceReviewerAgent，"
+            "針對以下政府採購爭議／查核報告進行結構化解析、277 項政府採購錯誤行為態樣比對與防弊摘要"
+            "（請先產出 HITL 人工覆核預覽與建議，暫不直接寫入資料庫）：\n\n"
+            f"{raw_text}"
+        )
+    else:
+        raise HTTPException(status_code=400, detail="請至少提供案件原文（raw_text）或追問訊息（message）。")
+
+    try:
+        cloud_result = query_remote_agent_engine(
+            message=prompt,
+            user_id=req.user_id or "govpro-web-auditor",
+            session_id=req.session_id or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"呼叫 GCP Vertex AI Agent Engine 失敗：{exc}",
+        )
+
+    local_pipeline = None
+    drawer_update = None
+    if req.include_local_structuring and raw_text:
+        pipeline_res = run_km_ingestion_pipeline(
+            raw_text=raw_text,
+            doc_type_hint=req.doc_type_hint or "auto",
+            hitl_confirm=False,
+            allow_duplicate=False,
+        )
+        local_pipeline = pipeline_res.model_dump(mode="json")
+        cand = pipeline_res.candidate_item
+        nav = run_navigator_agent(
+            f"{cand.title} {cand.dispute_topic} {' '.join(cand.law_refs[:4])}",
+            stage="stage3",
+            amount_twd=cand.budget_twd or 50_000_000,
+        )
+        drawer_update = {
+            "law_cards": nav["law_cards"],
+            "textbook_citations": nav["textbook_citations"],
+            "agent_topology": nav["agent_topology"],
+        }
+
+    return {
+        "cloud": cloud_result,
+        "pipeline": local_pipeline,
+        "analytics": KM_REPO.get_analytics(),
+        "drawer_update": drawer_update,
     }
 
 

@@ -525,22 +525,48 @@ def list_erroneous_patterns(
     return results
 
 
+def _load_km_hotspot_freq_safe() -> Dict[str, int]:
+    """安全讀取 data/km_materials.json 既有錯誤態樣頻次，建立防弊回饋閉環（零循環匯入風險）。"""
+    km_file = BASE_DIR / "data" / "km_materials.json"
+    if not km_file.exists():
+        return {}
+    try:
+        import json as _json
+
+        raw = _json.loads(km_file.read_text(encoding="utf-8"))
+        items = raw.get("items", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        freq: Dict[str, int] = {}
+        for rec in items:
+            if not isinstance(rec, dict):
+                continue
+            for c in rec.get("matched_pattern_codes") or []:
+                freq[c] = freq.get(c, 0) + 1
+        return freq
+    except Exception:
+        return {}
+
+
 def run_erroneous_patterns_skill_audit(
     text: str = "",
     module_ids: Optional[List[str]] = None,
     checked_codes: Optional[List[str]] = None,
     case_title: str = "政府採購錯誤行為態樣 Agent Skill 專案檢核",
+    hotspot_freq_map: Optional[Dict[str, int]] = None,
 ) -> Dict[str, Any]:
     """
     執行「政府採購錯誤行為態樣」Agent Skill 自動檢核：
     1. 針對輸入文件/案情文本進行五大模組 274 項規則比對（關鍵字＋複合語意規則）。
+    1. 針對輸入文件/案情文本進行五大模組 277 項規則比對（關鍵字＋複合語意規則）。
     2. 整合稽核人員手動勾選之 `checked_codes` 實務缺失項目。
     3. 產出風險分數、風險等級、命中態樣明細、模組分布與具體導正清單。
+    3. 結合機關 KM 知識庫（data/km_materials.json）既有高頻缺失熱點，建立防弊回饋閉環。
+    4. 產出風險分數、風險等級、命中態樣明細（含信心分數、溯源理由、熱點頻次）、模組分布與具體導正清單。
     """
     raw_text = (text or "").strip()
     t_lower = raw_text.lower()
     allowed_modules = set(module_ids) if module_ids else {m["id"] for m in ERRONEOUS_MODULES_META}
     manual_codes = set(checked_codes or [])
+    km_freq = hotspot_freq_map if hotspot_freq_map is not None else _load_km_hotspot_freq_safe()
 
     matched_map: Dict[str, Dict[str, Any]] = {}
 
@@ -637,6 +663,31 @@ def run_erroneous_patterns_skill_audit(
         key=lambda x: (severity_rank.get(x["severity"], 9), x["code"]),
     )
 
+    # 補齊 ADK 結構化信心分數、溯源理由與機關 KM 高頻缺失熱點回饋
+    hotspot_alerts: List[str] = []
+    for m in matched_list:
+        trig_cnt = len(m.get("matched_triggers") or [])
+        src = m.get("match_source", "ai_skill_scan")
+        if src in ("manual_checklist", "both"):
+            conf = 0.98
+        else:
+            base = 0.86 if m["severity"] == "CRITICAL" else (0.81 if m["severity"] == "HIGH" else 0.76)
+            conf = min(0.97, round(base + min(trig_cnt - 1, 3) * 0.04, 2))
+        km_cnt = int(km_freq.get(m["code"], 0))
+        is_hot = km_cnt >= 2
+        m["confidence"] = conf
+        m["agency_km_frequency"] = km_cnt
+        m["is_agency_hotspot"] = is_hot
+        m["rationale"] = (
+            f"命中準則【{m['category']} {m['item_no']}】（觸發依據：{'、'.join(m['matched_triggers'])}）；"
+            f"對應法令：{m['legal_basis']}。"
+            + (f" ⚠️ 本態樣已於機關 KM 知識庫累計出現 {km_cnt} 案，屬高頻重複缺失熱點！" if is_hot else "")
+        )
+        if is_hot:
+            hotspot_alerts.append(
+                f"🔥 機關高頻缺失熱點預警：[{m['code']}] {m['category']} {m['item_no']}（KM 庫已累計 {km_cnt} 案）"
+            )
+
     # 計算風險總分 (0~100) 與風險等級
     crit_cnt = sum(1 for x in matched_list if x["severity"] == "CRITICAL")
     high_cnt = sum(1 for x in matched_list if x["severity"] == "HIGH")
@@ -705,6 +756,7 @@ def run_erroneous_patterns_skill_audit(
         "module_breakdown": module_breakdown,
         "matched_patterns": matched_list,
         "matched_codes": [m["code"] for m in matched_list],
+        "hotspot_alerts": hotspot_alerts,
         "detected_violations": detected_violations,
         "remediation_plan": remediation_plan,
         "corrective_action": "\n".join(remediation_plan),

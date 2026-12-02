@@ -18,6 +18,12 @@ from backend.erroneous_patterns_skill import (
     run_erroneous_patterns_skill_audit,
     ERRONEOUS_PATTERNS_BY_CODE,
 )
+from backend.km_storage import (
+    load_km_document,
+    append_km_item_atomic,
+    delete_km_item_atomic,
+    get_hotspot_frequency_map,
+)
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -470,38 +476,38 @@ def _default_seed_km_materials() -> List[Dict[str, Any]]:
 
 
 class KMRepository:
-    """持久化於 data/km_materials.json 之爭議處理／調解／申訴／查核調查報告知識管理素材庫。"""
+    """
+    持久化於 data/km_materials.json 之爭議處理／調解／申訴／查核調查報告知識管理素材庫。
+    採用 Pydantic KmRepositoryDocument ({metadata, items}) ＋ FileLock ＋ os.replace 原子寫入。
+    """
 
     def __init__(self, data_file: Path = KM_DATA_FILE) -> None:
         self.data_file = data_file
         self._ensure_initialized()
 
     def _ensure_initialized(self) -> None:
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        if not self.data_file.exists():
-            self._save_all(_default_seed_km_materials())
+        try:
+            load_km_document(self.data_file, _default_seed_km_materials)
+        except OSError:
+            # 雲端唯讀容器（如 Vertex AI Agent Engine / Cloud Run）自動降級至系統暫存目錄
+            import tempfile
+
+            fallback_path = Path(tempfile.gettempdir()) / "govpro_km" / "km_materials.json"
+            self.data_file = fallback_path
+            load_km_document(self.data_file, _default_seed_km_materials)
+
+    def _load_doc(self):
+        return load_km_document(self.data_file, _default_seed_km_materials)
 
     def _load_all(self) -> List[Dict[str, Any]]:
-        self._ensure_initialized()
-        try:
-            raw = self.data_file.read_text(encoding="utf-8")
-            data = json.loads(raw)
-            if isinstance(data, list):
-                return data
-        except Exception:
-            pass
-        seeds = _default_seed_km_materials()
-        self._save_all(seeds)
-        return seeds
+        doc = self._load_doc()
+        return [it.model_dump(mode="json") for it in doc.items]
 
-    def _save_all(self, records: List[Dict[str, Any]]) -> None:
-        self.data_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.data_file.with_suffix(".tmp.json")
-        tmp_path.write_text(
-            json.dumps(records, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self.data_file)
+    def get_metadata(self) -> Dict[str, Any]:
+        return self._load_doc().metadata.model_dump(mode="json")
+
+    def get_hotspot_frequencies(self) -> Dict[str, int]:
+        return get_hotspot_frequency_map(self.data_file, _default_seed_km_materials)
 
     def list_materials(
         self,
@@ -529,19 +535,27 @@ class KMRepository:
                     str(r.get("agency", "")),
                     str(r.get("dispute_topic", "")),
                     str(r.get("outcome", "")),
+                    str(r.get("summary", "")),
                     str(r.get("facts_summary", "")),
                     str(r.get("decision_or_findings", "")),
                     str(r.get("km_lessons", "")),
                     " ".join(r.get("law_refs") or []),
                     " ".join(r.get("tags") or []),
+                    " ".join(r.get("top_missing_tags") or []),
                     " ".join(r.get("matched_pattern_codes") or []),
                 ]).lower()
                 if q not in hay:
                     continue
-            # 動態補齊錯誤態樣詳細標籤方便前端顯示
+            # 動態補齊錯誤態樣詳細標籤方便前端顯示（相容舊欄位 + 新 ADK confidence/rationale）
+            mp_by_code = {
+                mp.get("code"): mp
+                for mp in (r.get("matched_patterns") or [])
+                if isinstance(mp, dict) and mp.get("code")
+            }
             enriched_patterns = []
             for code in r.get("matched_pattern_codes") or []:
                 p = ERRONEOUS_PATTERNS_BY_CODE.get(code)
+                mp_meta = mp_by_code.get(code, {})
                 if p:
                     enriched_patterns.append({
                         "code": p["code"],
@@ -550,6 +564,9 @@ class KMRepository:
                         "severity": p["severity"],
                         "pattern": p["pattern"],
                         "legal_basis": p["legal_basis"],
+                        "confidence": mp_meta.get("confidence", 0.88),
+                        "rationale": mp_meta.get("rationale", ""),
+                        "is_agency_hotspot": mp_meta.get("is_agency_hotspot", False),
                     })
             type_meta = KM_DOC_TYPE_MAP.get(r.get("doc_type", ""), KM_DOC_TYPES[0])
             out.append({
@@ -561,9 +578,13 @@ class KMRepository:
             })
         return out
 
-    def create_material(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        records = self._load_all()
+    def create_material(
+        self,
+        payload: Dict[str, Any],
+        allow_duplicate: bool = True,
+    ) -> Dict[str, Any]:
         now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        hotspot_freq = self.get_hotspot_frequencies()
 
         combined_text = "\n".join([
             str(payload.get("title", "")),
@@ -576,13 +597,31 @@ class KMRepository:
         manual_codes = [c.strip() for c in (payload.get("matched_pattern_codes") or []) if c.strip()]
         auto_tag = bool(payload.get("auto_tag_patterns", True))
         skill_audit = None
+        structured_matched_patterns = list(payload.get("matched_patterns") or [])
+
         if auto_tag:
             skill_audit = run_erroneous_patterns_skill_audit(
                 text=combined_text,
                 checked_codes=manual_codes,
                 case_title=str(payload.get("title", "知識管理素材")),
+                hotspot_freq_map=hotspot_freq,
             )
             final_codes = skill_audit["matched_codes"]
+            if not structured_matched_patterns:
+                structured_matched_patterns = [
+                    {
+                        "code": mp["code"],
+                        "name": f"{mp['category']} {mp['item_no']}".strip(),
+                        "category": mp["category"],
+                        "item_no": mp["item_no"],
+                        "severity": mp["severity"],
+                        "legal_basis": mp["legal_basis"],
+                        "confidence": mp.get("confidence", 0.88),
+                        "rationale": mp.get("rationale", ""),
+                        "is_agency_hotspot": mp.get("is_agency_hotspot", False),
+                    }
+                    for mp in skill_audit["matched_patterns"]
+                ]
         else:
             final_codes = manual_codes
 
@@ -591,7 +630,6 @@ class KMRepository:
         if isinstance(raw_laws, str):
             raw_laws = [x.strip() for x in raw_laws.replace("、", ",").split(",") if x.strip()]
         if not raw_laws and skill_audit:
-            # 自命中態樣自動補充法條依據
             inferred_laws = []
             for p in skill_audit["matched_patterns"][:5]:
                 if p["legal_basis"] not in inferred_laws:
@@ -602,8 +640,10 @@ class KMRepository:
         if isinstance(raw_tags, str):
             raw_tags = [x.strip() for x in raw_tags.replace("、", ",").split(",") if x.strip()]
 
+        year_now = datetime.datetime.now().year
+        new_id = (payload.get("id") or "").strip() or f"KM-{year_now}-{uuid.uuid4().hex[:6].upper()}"
         new_record = {
-            "id": f"km-{uuid.uuid4().hex[:8]}",
+            "id": new_id,
             "doc_type": payload.get("doc_type") or "audit_report",
             "case_no": (payload.get("case_no") or "").strip() or f"KM-{datetime.datetime.now().strftime('%Y%m%d')}",
             "title": (payload.get("title") or "").strip() or "未命名採購查核／爭議知識管理素材",
@@ -614,37 +654,50 @@ class KMRepository:
             "case_date": (payload.get("case_date") or "").strip() or datetime.date.today().isoformat(),
             "outcome": (payload.get("outcome") or "").strip() or "已登錄知識庫列管追蹤",
             "dispute_topic": (payload.get("dispute_topic") or "").strip() or "綜合查核與爭議處理",
+            "summary": (payload.get("summary") or "").strip(),
             "facts_summary": (payload.get("facts_summary") or "").strip(),
             "decision_or_findings": (payload.get("decision_or_findings") or "").strip(),
             "km_lessons": (payload.get("km_lessons") or "").strip(),
+            "governance_reminders": list(payload.get("governance_reminders") or []),
             "matched_pattern_codes": final_codes,
+            "matched_patterns": structured_matched_patterns,
+            "top_missing_tags": list(payload.get("top_missing_tags") or []),
             "law_refs": raw_laws,
             "tags": raw_tags,
             "source_file": payload.get("source_file") or None,
             "created_at": now_str,
             "is_seed": False,
+            "is_user_added": True,
         }
 
-        records.insert(0, new_record)
-        self._save_all(records)
-
+        write_res = append_km_item_atomic(
+            data_file=self.data_file,
+            seed_factory=_default_seed_km_materials,
+            raw_item=new_record,
+            allow_duplicate=allow_duplicate,
+        )
+        saved_id = write_res["item"].id
         enriched = self.list_materials()
-        created_enriched = next((x for x in enriched if x["id"] == new_record["id"]), new_record)
+        created_enriched = next((x for x in enriched if x["id"] == saved_id), write_res["item"].model_dump(mode="json"))
         return {
             "record": created_enriched,
             "skill_audit": skill_audit,
+            "duplicate_detected": write_res["duplicate_detected"],
+            "existing_id": write_res["existing_id"],
+            "metadata": write_res["metadata"].model_dump(mode="json"),
         }
 
     def delete_material(self, material_id: str) -> bool:
-        records = self._load_all()
-        next_records = [r for r in records if r.get("id") != material_id]
-        if len(next_records) == len(records):
-            return False
-        self._save_all(next_records)
-        return True
+        deleted, _ = delete_km_item_atomic(
+            data_file=self.data_file,
+            seed_factory=_default_seed_km_materials,
+            material_id=material_id,
+        )
+        return deleted
 
     def get_analytics(self) -> Dict[str, Any]:
-        records = self._load_all()
+        doc = self._load_doc()
+        records = [it.model_dump(mode="json") for it in doc.items]
         by_type = []
         for dt in KM_DOC_TYPES:
             cnt = sum(1 for r in records if r.get("doc_type") == dt["id"])
@@ -686,6 +739,10 @@ class KMRepository:
             "total_materials": len(records),
             "user_contributed_count": sum(1 for r in records if not r.get("is_seed")),
             "total_budget_twd": total_budget,
+            "total_budget_wan": doc.metadata.total_budget_wan,
+            "schema_version": doc.metadata.version,
+            "updated_at": doc.metadata.updated_at,
+            "top_hotspot_codes": doc.metadata.top_hotspot_codes,
             "by_doc_type": by_type,
             "top_erroneous_patterns": top_patterns,
             "top_dispute_topics": top_topics,
@@ -693,12 +750,15 @@ class KMRepository:
         }
 
     def export_all(self) -> Dict[str, Any]:
-        records = self._load_all()
+        doc = self._load_doc()
+        records = [it.model_dump(mode="json") for it in doc.items]
         return {
             "platform": "政府採購AI領航員平台 V2.0 — 階段三知識管理素材庫",
             "exported_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "total_count": len(records),
+            "metadata": doc.metadata.model_dump(mode="json"),
             "analytics": self.get_analytics(),
+            "items": records,
             "materials": records,
         }
 

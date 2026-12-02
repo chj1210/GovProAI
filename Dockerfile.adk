@@ -1,0 +1,48 @@
+# ============================================================================
+# GovProAI V2.0 — Google Cloud Run 獨立 ADK Agent 容器映像檔 (Dockerfile.adk)
+# 同時打包 adk_km_agent/、backend/（277項錯誤行為態樣 Skill ＆ Pydantic Schema）、
+# skills/（SKILL.md）與種子知識庫 data/km_materials.json。
+#
+# 建置與部署範例：
+#   gcloud builds submit --tag gcr.io/$PROJECT_ID/govpro-adk-agent -f Dockerfile.adk .
+#   gcloud run deploy govpro-adk-agent \
+#     --image gcr.io/$PROJECT_ID/govpro-adk-agent \
+#     --region us-central1 \
+#     --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=TRUE,GOOGLE_CLOUD_PROJECT=$PROJECT_ID,GOOGLE_CLOUD_LOCATION=us-central1,GOVPRO_ADK_MODEL=gemini-2.5-flash" \
+#     --no-allow-unauthenticated
+# ============================================================================
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080 \
+    ADK_START_MODE=web \
+    GOVPRO_ADK_MODEL=gemini-2.5-flash
+
+WORKDIR /app
+
+# 安裝系統與 Python 依賴（含 Google ADK SDK）
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -r /app/requirements.txt google-adk
+
+# 複製 ADK 代理、核心法規／錯誤態樣引擎、Agent Skill 規範與種子 KM 庫
+COPY adk_km_agent /app/adk_km_agent
+COPY backend /app/backend
+COPY skills /app/skills
+RUN mkdir -p /app/data/uploads
+COPY data/km_materials.json /app/data/km_materials.json
+
+# 建立非 root 執行帳號以符合公務與 Cloud Run 資安最佳實踐
+RUN useradd --create-home --shell /bin/bash govpro \
+    && chown -R govpro:govpro /app
+USER govpro
+
+EXPOSE 8080
+
+# 支援透過環境變數 ADK_START_MODE 切換：
+#   web (預設) -> 啟動含互動測試介面之 ADK Web UI + API
+#   api        -> 僅啟動純 ADK API Server（無前端開發 UI，適合正式 API 整合）
+CMD ["sh", "-c", "if [ \"$ADK_START_MODE\" = \"api\" ]; then exec adk api_server --host 0.0.0.0 --port ${PORT} .; else exec adk web --host 0.0.0.0 --port ${PORT} .; fi"]
+

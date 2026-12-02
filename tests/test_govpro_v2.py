@@ -498,4 +498,255 @@ def test_stage3_pdf_official_doc_upload_and_archive():
             p.unlink()
 
 
+def test_stage3_adk_km_pipeline_schema_and_atomic_storage(monkeypatch):
+    """驗證 ADK 多代理協同管線、Pydantic {metadata, items} Schema、去重指紋、SHA-256 雜湊與 FileLock 原子寫入"""
+    import json
+    from pathlib import Path
+    from backend.dispute_km_engine import KM_DATA_FILE
+
+    # 隔離本機測試環境，避免受外部 shell 已設定之 KM_LOCAL_WEBHOOK_URL 影響
+    monkeypatch.delenv("KM_LOCAL_WEBHOOK_URL", raising=False)
+
+    # 1. 檢視 ADK Blueprint
+    r_bp = client.get("/api/stage3/km/adk-blueprint")
+    assert r_bp.status_code == 200
+    bp = r_bp.json()
+    assert bp["pipeline_name"] == "km_ingestion_pipeline"
+    assert len(bp["agents"]) == 4
+    assert bp["storage_schema_version"] == "2.0.0"
+
+    # 驗證 data/km_materials.json 已無痛升級為 {metadata, items} 結構且保留全部既有紀錄
+    raw_disk = json.loads(Path(KM_DATA_FILE).read_text(encoding="utf-8"))
+    assert isinstance(raw_disk, dict)
+    assert "metadata" in raw_disk and "items" in raw_disk
+    assert raw_disk["metadata"]["skill_source"] == "procurement_erroneous_patterns_277"
+    initial_count = len(raw_disk["items"])
+    assert initial_count >= 6
+
+    sample_text = (
+        "【採購申訴審議判斷書】案號：訴1159988號，招標機關：測試工程處，採購預算 5,200 萬元。"
+        "主旨：押標金不予發還與投標廠商資格認定爭議。"
+        "說明：非屬特殊或巨額採購卻限定投標廠商取得 ISO 9001 驗證並於投標時檢附原廠授權代理證明書，"
+        "且規定未繳交差額保證金者押標金不予發還。審議判斷撤銷原異議處理結果，申訴有理由。"
+    )
+
+    # 2. HITL 預覽模式 (hitl_confirm=False)：執行三代理但不落盤
+    r_preview = client.post(
+        "/api/stage3/km/adk-ingest",
+        json={"raw_text": sample_text, "hitl_confirm": False},
+    )
+    assert r_preview.status_code == 200
+    p_prev = r_preview.json()["pipeline"]
+    assert p_prev["hitl_committed"] is False
+    assert len(p_prev["trace"]) == 4
+    assert p_prev["trace"][3]["status"] == "AWAITING_HITL"
+    assert p_prev["parsed_draft"]["budget_wan"] == 5200.0
+    assert "EP-02-02" in p_prev["pattern_report"]["matched_pattern_codes"]
+    assert "EP-01-02" in p_prev["pattern_report"]["matched_pattern_codes"]
+    assert len(p_prev["candidate_item"]["audit_hash_sha256"]) == 64
+    assert all(0.0 < m["confidence"] <= 1.0 and m["rationale"] for m in p_prev["pattern_report"]["matched_patterns"])
+
+    # 3. HITL 確認落盤 (hitl_confirm=True)
+    r_commit = client.post(
+        "/api/stage3/km/adk-ingest",
+        json={"raw_text": sample_text, "hitl_confirm": True, "allow_duplicate": False},
+    )
+    assert r_commit.status_code == 200
+    p_com = r_commit.json()["pipeline"]
+    assert p_com["hitl_committed"] is True
+    assert p_com["duplicate_detected"] is False
+    saved_id = p_com["candidate_item"]["id"]
+
+    # 確認磁碟 metadata.total_items 已原子更新
+    disk_after = json.loads(Path(KM_DATA_FILE).read_text(encoding="utf-8"))
+    assert disk_after["metadata"]["total_items"] == initial_count + 1
+
+    # 4. 重複送出同案號文本應被去重指紋攔截
+    r_dup = client.post(
+        "/api/stage3/km/adk-ingest",
+        json={"raw_text": sample_text, "hitl_confirm": True, "allow_duplicate": False},
+    )
+    assert r_dup.status_code == 200
+    p_dup = r_dup.json()["pipeline"]
+    assert p_dup["duplicate_detected"] is True
+    assert p_dup["duplicate_existing_id"] == saved_id
+
+    # 5. 清理測試寫入資料
+    r_del = client.delete(f"/api/stage3/km/materials/{saved_id}")
+    assert r_del.status_code == 200
+    disk_clean = json.loads(Path(KM_DATA_FILE).read_text(encoding="utf-8"))
+    assert disk_clean["metadata"]["total_items"] == initial_count
+
+
+def test_stage3_km_webhook_token_protection_and_deploy_dry_run(monkeypatch):
+    """驗證遠端 ADK Webhook API Token 保護機制（Fail-Closed 503 / 401 / 200 去重）與 deploy_agent_engine --dry-run"""
+    import subprocess
+    import sys
+
+    sample_payload = {
+        "doc_type": "appeal_decision",
+        "case_no": "WEBHOOK-TEST-115",
+        "title": "【Webhook 測試】遠端 Agent Runtime 回寫內網 KM 知識庫案",
+        "authority": "行政院公共工程委員會採購申訴審議委員會",
+        "agency": "測試受查機關",
+        "budget_twd": 8_500_000,
+        "facts_summary": "投標文件限定 ISO 9001 驗證且未加註同等品。",
+        "decision_or_findings": "申訴有理由。",
+        "auto_tag_patterns": True,
+    }
+
+    # 1. 未設定 KM_WEBHOOK_API_TOKEN ➔ Fail-Closed 回傳 503
+    monkeypatch.delenv("KM_WEBHOOK_API_TOKEN", raising=False)
+    r_503 = client.post("/api/stage3/km/webhook", json=sample_payload)
+    assert r_503.status_code == 503
+
+    # 2. 設定 Token 後，未帶或帶錯 Token ➔ 回傳 401
+    secret_tok = "govpro-test-webhook-secret-token-2026"
+    monkeypatch.setenv("KM_WEBHOOK_API_TOKEN", secret_tok)
+    r_401_missing = client.post("/api/stage3/km/webhook", json=sample_payload)
+    assert r_401_missing.status_code == 401
+    r_401_wrong = client.post(
+        "/api/stage3/km/webhook",
+        json=sample_payload,
+        headers={"X-KM-Webhook-Token": "wrong-token"},
+    )
+    assert r_401_wrong.status_code == 401
+
+    # 3. 攜帶正確 X-KM-Webhook-Token ➔ 200 成功原子寫入
+    r_ok = client.post(
+        "/api/stage3/km/webhook",
+        json=sample_payload,
+        headers={"X-KM-Webhook-Token": secret_tok},
+    )
+    assert r_ok.status_code == 200
+    body_ok = r_ok.json()
+    assert body_ok["status"] == "created"
+    assert body_ok["source"] == "adk_remote_webhook"
+    created_id = body_ok["record"]["id"]
+
+    # 4. 使用 Authorization: Bearer 重複送出同筆 ➔ 200 但觸發去重攔截
+    r_dup = client.post(
+        "/api/stage3/km/webhook",
+        json=sample_payload,
+        headers={"Authorization": f"Bearer {secret_tok}"},
+    )
+    assert r_dup.status_code == 200
+    assert r_dup.json()["duplicate_detected"] is True
+    assert r_dup.json()["existing_id"] == created_id
+
+    # 清理測試記錄
+    r_del = client.delete(f"/api/stage3/km/materials/{created_id}")
+    assert r_del.status_code == 200
+
+    # 5. 驗證 deploy_agent_engine.py --dry-run 正常結束
+    proc = subprocess.run(
+        [sys.executable, "deploy_agent_engine.py", "--dry-run"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0
+    assert "--dry-run" in proc.stdout
+
+
+def test_remote_agent_client_and_cli_check(monkeypatch):
+    """驗證雲端 Vertex AI Agent Engine 用戶端解析、FastAPI 代理端點（離線 Mock）與 query_agent_engine.py --check"""
+    from pathlib import Path
+    import subprocess
+    import sys
+    from backend import main as main_mod
+    from backend.remote_agent_client import (
+        _parse_stream_event,
+        get_remote_agent_status,
+    )
+
+    # 1. 狀態檢核函式不外洩機敏資訊
+    st = get_remote_agent_status()
+    assert "configured" in st and "sdk_installed" in st and "agent_engine_short_id" in st
+    assert "KM_WEBHOOK_API_TOKEN" not in str(st)
+
+    # 2. 事件解析測試
+    ev = _parse_stream_event(
+        {
+            "author": "ErroneousPatternMatcherAgent",
+            "content": {
+                "parts": [
+                    {"function_call": {"name": "match_erroneous_patterns_tool"}},
+                    {"function_response": {"name": "match_erroneous_patterns_tool"}},
+                    {"text": "命中 EP-02-02 資格限制不當。"},
+                ]
+            },
+        },
+        step_index=2,
+    )
+    assert ev["author"] == "ErroneousPatternMatcherAgent"
+    assert ev["tool_calls"] == ["match_erroneous_patterns_tool"]
+    assert ev["tool_responses"] == ["match_erroneous_patterns_tool"]
+    assert "EP-02-02" in ev["text"]
+
+    # 3. 驗證 FastAPI 遠端代理查詢端點（離線 Mock 雲端呼叫 + 同步本機 HITL 結構化）
+    monkeypatch.setattr(
+        main_mod,
+        "get_remote_agent_status",
+        lambda: {
+            "configured": True,
+            "ready": True,
+            "sdk_installed": True,
+            "project": "test-proj",
+            "location": "us-central1",
+            "agent_engine_id": "projects/123/locations/us-central1/reasoningEngines/999",
+            "agent_engine_short_id": "999",
+            "console_url": "https://console.cloud.google.com/vertex-ai/agents/agent-engines?project=test-proj",
+        },
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "query_remote_agent_engine",
+        lambda message, user_id="", session_id="": {
+            "status": "ok",
+            "runtime_mode": "vertex_ai_agent_engine",
+            "project": "test-proj",
+            "location": "us-central1",
+            "agent_engine_id": "projects/123/locations/us-central1/reasoningEngines/999",
+            "agent_engine_short_id": "999",
+            "user_id": user_id,
+            "session_id": session_id or "sess-mock-001",
+            "latency_ms": 420.5,
+            "final_response": "【雲端三代理回覆】本案違反採購法第26條與第37條，建議撤銷原招標限制。",
+            "events": [ev],
+            "console_url": "https://console.cloud.google.com/vertex-ai/agents/agent-engines?project=test-proj",
+        },
+    )
+
+    resp = main_mod.api_stage3_km_remote_agent_query(
+        main_mod.RemoteAgentQueryRequest(
+            raw_text="某機關辦理 5,000 萬元工程採購，招標文件指定特定廠牌且限定 ISO 9001 驗證。",
+            include_local_structuring=True,
+        )
+    )
+    assert resp["cloud"]["session_id"] == "sess-mock-001"
+    assert "雲端三代理回覆" in resp["cloud"]["final_response"]
+    assert resp["pipeline"] is not None
+    assert resp["pipeline"]["hitl_committed"] is False
+    assert resp["drawer_update"] is not None
+
+    # 4. 驗證前端已編譯 SPA 包含一鍵切換雲端 Agent Engine 邏輯
+    bundle_text = (Path(__file__).resolve().parent.parent / "frontend" / "dist" / "assets" / "app.bundle.js").read_text(encoding="utf-8")
+    assert "/api/stage3/km/remote-agent/query" in bundle_text
+    assert "/api/stage3/km/remote-agent/status" in bundle_text
+
+    # 5. 驗證 query_agent_engine.py --check 正常執行
+    proc = subprocess.run(
+        [sys.executable, "query_agent_engine.py", "--check"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode in (0, 1)
+    assert "Vertex AI Agent Engine" in proc.stdout
+
+
+
+
+
 

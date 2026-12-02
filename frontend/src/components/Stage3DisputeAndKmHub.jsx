@@ -55,6 +55,20 @@ export default function Stage3DisputeAndKmHub({
   const [previewSkillAudit, setPreviewSkillAudit] = useState(null);
   const [submitBanner, setSubmitBanner] = useState('');
 
+  // ADK 多代理協同管線 (km_ingestion_pipeline) 與 雲端 Vertex AI Agent Engine 切換 State
+  const [adkBlueprint, setAdkBlueprint] = useState(null);
+  const [adkExecutionTarget, setAdkExecutionTarget] = useState('local');
+  const [remoteAgentStatus, setRemoteAgentStatus] = useState(null);
+  const [cloudSessionId, setCloudSessionId] = useState('');
+  const [cloudFollowUp, setCloudFollowUp] = useState('');
+  const [cloudResult, setCloudResult] = useState(null);
+  const [isCloudRunning, setIsCloudRunning] = useState(false);
+  const [adkRawText, setAdkRawText] = useState(
+    '【採購申訴審議判斷書】案號：訴1150012號，招標機關：某工程處，採購預算 5,200 萬元。\n主旨：押標金不予發還與投標廠商資格認定爭議。\n說明：招標文件非屬特殊或巨額採購卻限定投標廠商須取得 ISO 9001 驗證並於投標時檢附原廠授權代理證明書，且未依採購法第58條程序即於招標文件規定未繳交差額保證金者押標金不予發還。申訴會認定違反採購法第36條、第37條及第58條，原異議處理結果撤銷，申訴有理由。'
+  );
+  const [adkResult, setAdkResult] = useState(null);
+  const [adkStatusMsg, setAdkStatusMsg] = useState('');
+
   useEffect(() => {
     fetch('/api/stage3/disputes/reference')
       .then((r) => r.json())
@@ -77,6 +91,14 @@ export default function Stage3DisputeAndKmHub({
       true
     );
     fetchKmMaterials('all', 'all', '');
+    fetch('/api/stage3/km/adk-blueprint')
+      .then((r) => r.json())
+      .then((bp) => setAdkBlueprint(bp))
+      .catch(() => {});
+    fetch('/api/stage3/km/remote-agent/status')
+      .then((r) => r.json())
+      .then((st) => setRemoteAgentStatus(st))
+      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -230,6 +252,117 @@ export default function Stage3DisputeAndKmHub({
         );
       })
       .catch((err) => setSubmitBanner('❌ 上傳連線錯誤：' + String(err)));
+  };
+
+  const handleRunCloudAgent = (customFollowUpText) => {
+    const isFollowUp = Boolean(customFollowUpText && customFollowUpText.trim());
+    if (!isFollowUp && !adkRawText.trim()) {
+      setAdkStatusMsg('⚠️ 請先貼上異議／申訴／調解／函釋或查核調查報告原文。');
+      return;
+    }
+    if (isCloudRunning) return;
+    setIsCloudRunning(true);
+    setAdkStatusMsg(
+      isFollowUp
+        ? '⏳ 正在向 GCP Vertex AI Agent Engine 傳送同 Session 追問，請稍候...'
+        : '⏳ 正在連線 GCP Vertex AI Agent Engine（Gemini 多代理實時推理 ＋ 277 項錯誤態樣比對）...'
+    );
+    fetch('/api/stage3/km/remote-agent/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: isFollowUp ? customFollowUpText.trim() : '',
+        raw_text: isFollowUp ? '' : adkRawText,
+        doc_type_hint: 'auto',
+        user_id: 'govpro-web-auditor',
+        session_id: cloudSessionId || '',
+        include_local_structuring: !isFollowUp,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        setIsCloudRunning(false);
+        if (data.detail) {
+          setAdkStatusMsg('❌ 雲端 Vertex AI Agent Engine 呼叫失敗：' + data.detail);
+          return;
+        }
+        if (data.cloud) {
+          setCloudResult(data.cloud);
+          if (data.cloud.session_id) setCloudSessionId(data.cloud.session_id);
+          setAdkStatusMsg(
+            '✅ 雲端 Vertex AI Agent Engine 推理完成（耗時 ' +
+              data.cloud.latency_ms +
+              ' ms｜Engine ID: ' +
+              data.cloud.agent_engine_short_id +
+              '｜Session: ' +
+              (data.cloud.session_id || '').slice(0, 14) +
+              '…）。您可繼續追問，或直接點「HITL 確認並原子寫入」落盤至本機知識庫。'
+          );
+        }
+        if (data.pipeline) setAdkResult(data.pipeline);
+        if (data.analytics) setKmAnalytics(data.analytics);
+        if (data.drawer_update && onUpdateDrawer) onUpdateDrawer(data.drawer_update);
+        if (isFollowUp) setCloudFollowUp('');
+      })
+      .catch((err) => {
+        setIsCloudRunning(false);
+        setAdkStatusMsg('❌ 雲端連線發生錯誤：' + String(err));
+      });
+  };
+
+  const handleRunAdkPipeline = (confirmCommit) => {
+    if (!adkRawText.trim()) {
+      setAdkStatusMsg('⚠️ 請先貼上異議／申訴／調解／函釋或查核調查報告原文。');
+      return;
+    }
+    setAdkStatusMsg(
+      confirmCommit
+        ? '⏳ 正在執行 HITL 確認並透過 FileLock + os.replace 原子寫入 data/km_materials.json...'
+        : '⏳ 正在執行 ADK 多代理管線（CaseParserAgent ➔ ErroneousPatternMatcherAgent ➔ GovernanceReviewerAgent）...'
+    );
+    fetch('/api/stage3/km/adk-ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        raw_text: adkRawText,
+        doc_type_hint: 'auto',
+        hitl_confirm: Boolean(confirmCommit),
+        allow_duplicate: false,
+      }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data.pipeline) {
+          setAdkResult(data.pipeline);
+          if (data.pipeline.duplicate_detected) {
+            setAdkStatusMsg(
+              '⚠️ 去重指紋攔截：知識庫已存在相同案件（ID: ' +
+                data.pipeline.duplicate_existing_id +
+                '），已自動略過重複寫入。'
+            );
+          } else if (data.pipeline.hitl_committed) {
+            setAdkStatusMsg(
+              '✅ HITL 確認並原子落盤成功！新素材 ID：' +
+                data.pipeline.candidate_item.id +
+                '｜SHA-256：' +
+                (data.pipeline.candidate_item.audit_hash_sha256 || '').slice(0, 16) +
+                '…（已重算機關高頻熱點回饋閉環）'
+            );
+            fetchKmMaterials(filterDocType, filterPatternCode, filterQuery);
+          } else {
+            setAdkStatusMsg(
+              '✅ ADK 三代理結構化解析與防弊覆核完成（完備度 ' +
+                data.pipeline.governance_review.quality_score +
+                '/100，命中 ' +
+                (data.pipeline.pattern_report.matched_patterns || []).length +
+                ' 項錯誤態樣），請人工覆核後點選「HITL 確認原子寫入」。'
+            );
+          }
+        }
+        if (data.analytics) setKmAnalytics(data.analytics);
+        if (data.drawer_update && onUpdateDrawer) onUpdateDrawer(data.drawer_update);
+      })
+      .catch((err) => setAdkStatusMsg('❌ ADK 管線執行失敗：' + String(err)));
   };
 
   const handlePreviewAutoTag = () => {
@@ -1025,6 +1158,328 @@ export default function Stage3DisputeAndKmHub({
         )}
       </section>
 
+      {/* 一之二、ADK 多代理協同攝取與 HITL 覆核工作台 (km_ingestion_pipeline) */}
+      <section className="content-card">
+        <div className="card-header-row">
+          <div>
+            <span className="badge-navy">
+              ADK MULTI-AGENT PIPELINE · km_ingestion_pipeline (Schema v
+              {adkBlueprint ? adkBlueprint.storage_schema_version : '2.0.0'})
+            </span>
+            <h2 className="section-heading" style={{ marginTop: '6px' }}>
+              🤖 【ADK 多代理協同攝取 ＆ 原子持久化工作台】（CaseParser ➔ PatternMatcher ➔ GovernanceReviewer ➔ FileLock 寫盤）
+            </h2>
+            <p className="section-desc">
+              直接貼上原始異議、申訴審議判斷、履約調解或監察／稽核報告內文，由 ADK 四階段代理自動完成 Pydantic Schema 解析、277 項錯誤態樣信心分數與溯源理由比對、機關高頻熱點預警與 SHA-256 軌跡雜湊，經 HITL 確認後原子寫入 <code>data/km_materials.json</code>（含去重指紋防護）。
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            {adkBlueprint && (
+              <span className={adkExecutionTarget === 'cloud' ? 'badge-navy' : 'badge-emerald'}>
+                目前引擎：
+                {adkExecutionTarget === 'cloud'
+                  ? '☁️ 雲端 Vertex AI Agent Engine'
+                  : adkBlueprint.adk_sdk_installed
+                  ? '🏠 本機內網 ADK SDK'
+                  : '🏠 本機離線 ADK 模式'}
+              </span>
+            )}
+            {remoteAgentStatus && remoteAgentStatus.configured && remoteAgentStatus.console_url && (
+              <a
+                href={remoteAgentStatus.console_url}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-outline-sm"
+                style={{ textDecoration: 'none' }}
+              >
+                🔗 GCP Agent Engine 監控台
+              </a>
+            )}
+          </div>
+        </div>
+
+        {/* 一鍵切換：本機內網離線 ADK 引擎 vs. 雲端 Vertex AI Agent Engine */}
+        <div
+          className="res-item"
+          style={{
+            marginBottom: '14px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '10px',
+          }}
+        >
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+            <strong>⚡ 一鍵切換執行引擎：</strong>
+            <button
+              className={adkExecutionTarget === 'local' ? 'chip-btn active' : 'chip-btn'}
+              onClick={() => {
+                setAdkExecutionTarget('local');
+                setAdkStatusMsg('🏠 已切換為「本機內網離線 ADK 引擎」（零外部網路、毫秒級結構化比對與本地原子落盤）。');
+              }}
+            >
+              🏠 本機內網離線 ADK（毫秒級／免連外網）
+            </button>
+            <button
+              className={adkExecutionTarget === 'cloud' ? 'chip-btn active' : 'chip-btn'}
+              onClick={() => {
+                setAdkExecutionTarget('cloud');
+                if (remoteAgentStatus && remoteAgentStatus.ready) {
+                  setAdkStatusMsg(
+                    '☁️ 已切換為「GCP Vertex AI Agent Engine 雲端多代理模式」（Project: ' +
+                      remoteAgentStatus.project +
+                      '｜ID: ' +
+                      remoteAgentStatus.agent_engine_short_id +
+                      '）。'
+                  );
+                } else {
+                  setAdkStatusMsg(
+                    '⚠️ 尚未偵測到完整雲端設定，請確認 adk_km_agent/.env 已填入 GOOGLE_CLOUD_PROJECT 與 AGENT_ENGINE_ID。'
+                  );
+                }
+              }}
+            >
+              ☁️ 雲端 Vertex AI Agent Engine（Gemini 多代理實時推理）
+            </button>
+          </div>
+
+          <div style={{ fontSize: '13px', color: '#475569' }}>
+            {remoteAgentStatus && remoteAgentStatus.ready ? (
+              <span>
+                🟢 雲端就緒：<code>{remoteAgentStatus.agent_engine_short_id}</code>（{remoteAgentStatus.location}）
+              </span>
+            ) : (
+              <span>🟡 雲端尚未綁定 AGENT_ENGINE_ID（可執行 deploy_agent_engine.py 部署）</span>
+            )}
+          </div>
+        </div>
+
+        <div className="scanner-workbench-grid">
+          <div className="scanner-input-panel">
+            <strong>
+              📝 貼上原始案件／公文／調查報告文本（
+              {adkExecutionTarget === 'cloud'
+                ? '送交雲端 Vertex AI Agent Engine 深度推理 ＋ 同步本機 HITL 草稿'
+                : '供本機 ADK 管線一鍵解析'}
+              ）
+            </strong>
+            <textarea
+              className="scanner-textarea"
+              rows={6}
+              style={{ marginTop: '8px' }}
+              value={adkRawText}
+              onChange={(e) => setAdkRawText(e.target.value)}
+              placeholder="貼上申訴審議判斷書、調解建議、採購稽核或監察調查報告原文..."
+            />
+            <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+              {adkExecutionTarget === 'cloud' ? (
+                <button
+                  className="btn-primary"
+                  disabled={isCloudRunning}
+                  onClick={() => handleRunCloudAgent('')}
+                >
+                  {isCloudRunning
+                    ? '⏳ 雲端 Vertex AI Agent Engine 推理中...'
+                    : '☁️ 呼叫雲端 Vertex AI Agent Engine 深度解析（HITL 預覽）'}
+                </button>
+              ) : (
+                <button className="btn-primary" onClick={() => handleRunAdkPipeline(false)}>
+                  🚀 執行本機 ADK 三代理結構化解析與防弊覆核（HITL 預覽）
+                </button>
+              )}
+              <button className="btn-amber" onClick={() => handleRunAdkPipeline(true)}>
+                ✅ HITL 確認並原子寫入 data/km_materials.json
+              </button>
+            </div>
+
+            {adkExecutionTarget === 'cloud' && (
+              <div style={{ marginTop: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    className="chip-btn"
+                    disabled={isCloudRunning}
+                    onClick={() =>
+                      handleRunCloudAgent(
+                        '請呼叫 get_km_hotspots_tool 查詢本機關目前累計高頻命中的政府採購錯誤行為態樣 TOP 排行，並條列下一年度採購稽核防弊重點。'
+                      )
+                    }
+                  >
+                    🔥 雲端查詢機關高頻缺失熱點
+                  </button>
+                  <button
+                    className="chip-btn"
+                    disabled={isCloudRunning}
+                    onClick={() => {
+                      setCloudSessionId('');
+                      setCloudResult(null);
+                      setAdkStatusMsg('🔄 已清除目前雲端 Session，下一則指令將建立全新的 Vertex AI 對話上下文。');
+                    }}
+                  >
+                    🔄 開啟新雲端 Session
+                  </button>
+                  {cloudSessionId && (
+                    <span className="badge-navy">Session: {cloudSessionId.slice(0, 16)}…</span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  <input
+                    type="text"
+                    className="filter-search-input"
+                    style={{ flex: 1, minWidth: '220px' }}
+                    value={cloudFollowUp}
+                    onChange={(e) => setCloudFollowUp(e.target.value)}
+                    placeholder="在同一雲端 Session 繼續追問（例：請草擬本案監察院糾正案文要點或採購稽核缺失改善通知）..."
+                  />
+                  <button
+                    className="btn-secondary"
+                    disabled={isCloudRunning || !cloudFollowUp.trim()}
+                    onClick={() => handleRunCloudAgent(cloudFollowUp)}
+                  >
+                    💬 送出雲端追問
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {adkStatusMsg && (
+              <div className="safe-harbor-box" style={{ marginTop: '12px', marginBottom: 0 }}>
+                {adkStatusMsg}
+              </div>
+            )}
+          </div>
+
+          <div className="scanner-output-panel">
+            <strong>
+              🕸️{' '}
+              {adkExecutionTarget === 'cloud'
+                ? '雲端 Vertex AI Agent Engine 推理結果 ＆ 本機 HITL 覆核預覽'
+                : 'ADK 多代理執行軌跡 ＆ HITL 結構化覆核預覽'}
+            </strong>
+
+            {cloudResult && (
+              <div
+                className="res-item"
+                style={{
+                  marginTop: '10px',
+                  borderLeft: '4px solid #0F2942',
+                  backgroundColor: '#F8FAFC',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: '6px',
+                  }}
+                >
+                  <strong>☁️ Vertex AI Agent Engine 雲端 Gemini 多代理回覆</strong>
+                  <div>
+                    <span className="badge-emerald">{cloudResult.latency_ms} ms</span>{' '}
+                    <span className="badge-navy">ID: {cloudResult.agent_engine_short_id}</span>
+                  </div>
+                </div>
+
+                {cloudResult.events && cloudResult.events.length > 0 && (
+                  <div style={{ marginTop: '8px', fontSize: '12.5px', color: '#475569' }}>
+                    <strong>雲端多代理工具呼叫軌跡：</strong>
+                    {cloudResult.events.map((ev, idx) => (
+                      <div key={idx} style={{ marginTop: '3px', paddingLeft: '6px' }}>
+                        <span className="badge-navy">#{ev.step} {ev.author}</span>{' '}
+                        {ev.tool_calls && ev.tool_calls.length > 0 && (
+                          <span>🔧 呼叫 {ev.tool_calls.join(', ')} </span>
+                        )}
+                        {ev.tool_responses && ev.tool_responses.length > 0 && (
+                          <span>📥 回傳 {ev.tool_responses.join(', ')}</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    marginTop: '10px',
+                    padding: '10px 12px',
+                    backgroundColor: '#FFFFFF',
+                    border: '1px solid #CBD5E1',
+                    borderRadius: '8px',
+                    whiteSpace: 'pre-wrap',
+                    fontSize: '13.5px',
+                    lineHeight: '1.65',
+                    color: '#1E293B',
+                    maxHeight: '340px',
+                    overflowY: 'auto',
+                  }}
+                >
+                  {cloudResult.final_response}
+                </div>
+              </div>
+            )}
+
+            {!adkResult && !cloudResult && (
+              <div className="res-item" style={{ marginTop: '10px' }}>
+                點擊左側「執行 ADK 三代理結構化解析與防弊覆核」，系統將依序調用：
+                <ol style={{ margin: '6px 0 0', paddingLeft: '20px' }}>
+                  <li><strong>CaseParserAgent</strong>：抽取案號、機關、預算萬元、法條並驗證 Pydantic Draft</li>
+                  <li><strong>ErroneousPatternMatcherAgent</strong>：比對 277 項錯誤行為態樣並輸出信心分數、溯源理由與熱點預警</li>
+                  <li><strong>GovernanceReviewerAgent</strong>：覆核缺漏欄位、產出防弊重點摘要與後續採購／查核提醒</li>
+                  <li><strong>save_km_material_tool</strong>：HITL 確認後去重檢核、計算 SHA-256 並以 FileLock + os.replace 原子落盤</li>
+                </ol>
+              </div>
+            )}
+
+            {adkResult && (
+              <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div className="res-item">
+                  <strong>⚙️ 四階段 ADK 代理執行軌跡：</strong>
+                  {(adkResult.trace || []).map((st, idx) => (
+                    <div key={idx} style={{ fontSize: '13.5px', marginTop: '4px' }}>
+                      <span className="badge-navy">STEP {idx + 1}</span>{' '}
+                      <strong>{st.agent_name}</strong>{' '}
+                      <span className="badge-emerald">{st.status} ({st.latency_ms} ms)</span>
+                      <div style={{ color: '#475569', paddingLeft: '8px' }}>{st.output_summary}</div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="res-item">
+                  <strong>🛡️ GovernanceReviewerAgent 防弊重點摘要（完備度 {adkResult.governance_review.quality_score}/100）：</strong>
+                  <p style={{ margin: '6px 0' }}>{adkResult.governance_review.executive_summary}</p>
+                  <div style={{ fontSize: '13px', color: '#0F2942' }}>
+                    🔐 SHA-256 稽核軌跡指紋：<code>{(adkResult.candidate_item.audit_hash_sha256 || '').slice(0, 28)}…</code>
+                  </div>
+                </div>
+
+                {adkResult.pattern_report.hotspot_alerts && adkResult.pattern_report.hotspot_alerts.length > 0 && (
+                  <div className="defect-warning-line">
+                    {adkResult.pattern_report.hotspot_alerts.map((al, i) => (
+                      <div key={i}>{al}</div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="res-item">
+                  <strong>🎯 命中錯誤行為態樣（含信心分數與溯源理由）：</strong>
+                  {(adkResult.pattern_report.matched_patterns || []).map((mp) => (
+                    <div key={mp.code} style={{ marginTop: '6px', paddingTop: '6px', borderTop: '1px dashed #E2E8F0', fontSize: '13.5px' }}>
+                      <span className={mp.severity === 'CRITICAL' ? 'badge-red' : 'badge-amber'}>{mp.code}</span>{' '}
+                      <strong>{mp.name}</strong>{' '}
+                      <span className="badge-navy">信心 {Math.round((mp.confidence || 0.85) * 100)}%</span>
+                      {mp.is_agency_hotspot && <span className="badge-red" style={{ marginLeft: '6px' }}>🔥 機關高頻熱點</span>}
+                      <div style={{ color: '#475569', marginTop: '2px' }}>{mp.rationale}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
       {/* 二、新增／輸入爭議處理（異議／申訴／調解）或查核／調查報告素材表單 */}
       <section className="content-card">
         <div className="card-header-row">
@@ -1423,10 +1878,19 @@ export default function Stage3DisputeAndKmHub({
                         key={pd.code}
                         className={pd.severity === 'CRITICAL' ? 'badge-red' : 'badge-amber'}
                         title={pd.pattern}
+                        title={pd.rationale || pd.pattern}
                       >
                         {pd.code}（{pd.category}）
+                        {pd.is_agency_hotspot ? '🔥 ' : ''}
+                        {pd.code}（{pd.category}｜{Math.round((pd.confidence || 0.88) * 100)}%）
                       </span>
                     ))}
+                  </div>
+                )}
+
+                {rec.audit_hash_sha256 && (
+                  <div style={{ fontSize: '12.5px', color: '#64748B', marginBottom: '8px' }}>
+                    🔐 SHA-256 稽核指紋：<code>{rec.audit_hash_sha256.slice(0, 24)}…</code>
                   </div>
                 )}
 
